@@ -60,7 +60,13 @@ function ingressRules(template: Template) {
   return [...inline, ...standalone];
 }
 
-describe('Phase 5〜7 のスタック', () => {
+function imageLambdas(template: Template) {
+  return Object.entries(template.findResources('AWS::Lambda::Function', {
+    Properties: { PackageType: 'Image' },
+  }));
+}
+
+describe('Phase 5〜8 のスタック', () => {
   const stacks = createStacks(allowedCidrs);
   const assembly = stacks.app.synth();
   const network = Template.fromStack(stacks.network);
@@ -92,7 +98,7 @@ describe('Phase 5〜7 のスタック', () => {
     expect(stacks.network.availabilityZones).toEqual(['ap-southeast-2a', 'ap-southeast-2b']);
   });
 
-  test('VPC は2 AZ の public と isolated に分け、NAT を作らない', () => {
+  test('VPC は2 AZ の public と isolated に分け、Network には NAT を作らない', () => {
     network.hasResourceProperties('AWS::EC2::VPC', { CidrBlock: '10.1.0.0/16' });
     network.resourceCountIs('AWS::EC2::NatGateway', 0);
     network.resourceCountIs('AWS::EC2::Subnet', 4);
@@ -159,64 +165,52 @@ describe('Phase 5〜7 のスタック', () => {
     }
   });
 
-  test('ALB の SG は指定した CIDR の TCP 80 だけを許可する', () => {
-    application.resourceCountIs('AWS::EC2::SecurityGroup', 3);
-    const alb = group(application, 'statuspage alb');
-    const rules = ingressRules(application).filter(rule => JSON.stringify(rule.GroupId) === JSON.stringify(groupId(alb.id)));
-    expect(rules).toEqual(allowedCidrs.map(cidr => ({
-      GroupId: groupId(alb.id),
-      CidrIp: cidr,
-      IpProtocol: 'tcp',
-      FromPort: 80,
-      ToPort: 80,
-      Description: 'allowed cidr',
-    })));
+  test('App は Lambda 用プライベートサブネット2つと NAT ゲートウェイ1個を所有する', () => {
+    application.resourceCountIs('AWS::EC2::EIP', 1);
+    application.resourceCountIs('AWS::EC2::NatGateway', 1);
+    const nat = singleResource(application, 'AWS::EC2::NatGateway', {});
+    expect(nat.properties.SubnetId).toEqual(
+      stacks.application.resolve(stacks.network.vpc.publicSubnets[0].subnetId),
+    );
+    application.resourceCountIs('AWS::EC2::Subnet', 2);
+    const subnets = Object.values(application.findResources('AWS::EC2::Subnet'));
+    expect(subnets.map(s => [s.Properties.AvailabilityZone, s.Properties.CidrBlock]).sort()).toEqual([
+      ['ap-southeast-2a', '10.1.10.0/24'],
+      ['ap-southeast-2b', '10.1.11.0/24'],
+    ]);
+    expect(subnets.every(s => s.Properties.MapPublicIpOnLaunch === false)).toBe(true);
+    application.resourceCountIs('AWS::EC2::Route', 1);
+    application.hasResourceProperties('AWS::EC2::Route', {
+      DestinationCidrBlock: '0.0.0.0/0',
+      NatGatewayId: { Ref: nat.id },
+    });
+    application.resourceCountIs('AWS::EC2::SubnetRouteTableAssociation', 2);
   });
 
-  test('CIDR を渡さない ALB と worker の SG は受信ルールがない', () => {
-    const closedStacks = createStacks();
-    const closed = Template.fromStack(closedStacks.application);
-    for (const description of ['statuspage alb', 'statuspage worker']) {
-      const sg = group(closed, description);
-      expect(ingressRules(closed).filter(rule => JSON.stringify(rule.GroupId) === JSON.stringify(groupId(sg.id)))).toEqual([]);
-    }
-  });
+  test('DB の受信は App 所有の lambda SG からの TCP 5432 の1ルールだけ', () => {
+    application.resourceCountIs('AWS::EC2::SecurityGroup', 1);
+    const lambdaSg = group(application, 'statuspage lambda');
+    // Lambda SG 自体にインバウンドはなく、外向き通信のみ許可する。
+    expect(ingressRules(application).filter(
+      rule => JSON.stringify(rule.GroupId) === JSON.stringify(groupId(lambdaSg.id)),
+    )).toEqual([]);
+    expect(lambdaSg.properties.SecurityGroupEgress).toEqual([
+      expect.objectContaining({ CidrIp: '0.0.0.0/0', IpProtocol: '-1' }),
+    ]);
 
-  test('web は ALB の SG からの TCP 8000 だけ、web と worker の外向き通信は許可する', () => {
-    const alb = group(application, 'statuspage alb');
-    const web = group(application, 'statuspage web');
-    expect(ingressRules(application).filter(rule => JSON.stringify(rule.GroupId) === JSON.stringify(groupId(web.id)))).toEqual([{
-      GroupId: groupId(web.id),
-      SourceSecurityGroupId: groupId(alb.id),
-      IpProtocol: 'tcp',
-      FromPort: 8000,
-      ToPort: 8000,
-      Description: 'from alb',
-    }]);
-    for (const description of ['statuspage web', 'statuspage worker']) {
-      expect(group(application, description).properties.SecurityGroupEgress).toEqual([
-        expect.objectContaining({ CidrIp: '0.0.0.0/0', IpProtocol: '-1' }),
-      ]);
-    }
-  });
-
-  test('DB の受信は App 所有の web と worker からの TCP 5432 の2ルールだけ', () => {
     const dbId = stacks.application.resolve(stacks.network.dbSecurityGroup.securityGroupId);
-    const rules = ingressRules(application).filter(rule => JSON.stringify(rule.GroupId) === JSON.stringify(dbId));
-    expect(rules).toHaveLength(2);
-    expect(rules).toEqual(expect.arrayContaining(['web', 'worker'].map(name => ({
+    const rules = ingressRules(application).filter(
+      rule => JSON.stringify(rule.GroupId) === JSON.stringify(dbId),
+    );
+    expect(rules).toEqual([{
       GroupId: dbId,
-      SourceSecurityGroupId: groupId(group(application, `statuspage ${name}`).id),
+      SourceSecurityGroupId: groupId(lambdaSg.id),
       IpProtocol: 'tcp',
       FromPort: 5432,
       ToPort: 5432,
-      Description: `from ${name}`,
-    }))));
-    expect(Object.keys(application.findResources('AWS::EC2::SecurityGroupIngress', {
-      Properties: { FromPort: 5432 },
-    }))).toHaveLength(2);
+      Description: 'from lambda',
+    }]);
     database.resourceCountIs('AWS::EC2::SecurityGroupIngress', 0);
-    expect(ingressRules(application).filter(rule => rule.FromPort === 5432)).toEqual(rules);
   });
 
   test('依存関係は App → Database・Network、Database → Network のみで Registry と Pipeline は独立する', () => {
@@ -239,173 +233,198 @@ describe('Phase 5〜7 のスタック', () => {
     }
   });
 
-  test('ターゲットグループは浅いヘルスチェックと30秒の登録解除遅延を使う', () => {
-    application.resourceCountIs('AWS::ElasticLoadBalancingV2::TargetGroup', 1);
-    application.hasResourceProperties('AWS::ElasticLoadBalancingV2::TargetGroup', {
-      Protocol: 'HTTP',
-      Port: 8000,
-      TargetType: 'ip',
-      HealthCheckPath: '/healthz',
-      HealthCheckIntervalSeconds: 10,
-      HealthCheckTimeoutSeconds: 5,
-      HealthyThresholdCount: 2,
-      UnhealthyThresholdCount: 2,
-      Matcher: { HttpCode: '200' },
-      TargetGroupAttributes: Match.arrayWith([{ Key: 'deregistration_delay.timeout_seconds', Value: '30' }]),
-    });
-  });
-
-  test('ALB は public サブネットを使い、HTTP 80 を api のターゲットへ転送する', () => {
-    const alb = singleResource(application, 'AWS::ElasticLoadBalancingV2::LoadBalancer', {});
-    expect(alb.properties).toMatchObject({
-      Scheme: 'internet-facing',
-      Type: 'application',
-      SecurityGroups: [groupId(group(application, 'statuspage alb').id)],
-      Subnets: stacks.network.vpc.publicSubnets.map(subnet => stacks.application.resolve(subnet.subnetId)),
-    });
-    const target = singleResource(application, 'AWS::ElasticLoadBalancingV2::TargetGroup', {});
-    application.resourceCountIs('AWS::ElasticLoadBalancingV2::Listener', 1);
-    application.hasResourceProperties('AWS::ElasticLoadBalancingV2::Listener', {
-      Port: 80,
-      Protocol: 'HTTP',
-      LoadBalancerArn: { Ref: alb.id },
-      DefaultActions: [{ Type: 'forward', TargetGroupArn: { Ref: target.id } }],
-    });
-    application.hasOutput('AlbDnsName', { Value: { 'Fn::GetAtt': [alb.id, 'DNSName'] } });
-  });
-
-  test('App は ASG・起動テンプレート・NAT を作らず、Container Insights を無効にする', () => {
-    for (const type of ['AWS::AutoScaling::AutoScalingGroup', 'AWS::EC2::LaunchTemplate', 'AWS::EC2::NatGateway']) {
+  test('App は ECS・ALB・ASG・起動テンプレートを作らない', () => {
+    for (const type of [
+      'AWS::ECS::Cluster',
+      'AWS::ECS::Service',
+      'AWS::ECS::TaskDefinition',
+      'AWS::ElasticLoadBalancingV2::LoadBalancer',
+      'AWS::AutoScaling::AutoScalingGroup',
+      'AWS::EC2::LaunchTemplate',
+    ]) {
       application.resourceCountIs(type, 0);
     }
-    application.hasResourceProperties('AWS::ECS::Cluster', {
-      ClusterSettings: [{ Name: 'containerInsights', Value: 'disabled' }],
-    });
   });
 
-  test('タスク2つは小さい ARM Fargate で、秘密を値としてテンプレートへ残さない', () => {
-    application.resourceCountIs('AWS::ECS::TaskDefinition', 2);
-    for (const name of ['api', 'worker']) {
-      const task = singleResource(application, 'AWS::ECS::TaskDefinition', {
-        ContainerDefinitions: Match.arrayWith([Match.objectLike({ Name: name })]),
-      }).properties;
-      expect(task).toMatchObject({
-        RequiresCompatibilities: ['FARGATE'], NetworkMode: 'awsvpc', Cpu: '256', Memory: '512',
-        RuntimePlatform: { CpuArchitecture: 'ARM64', OperatingSystemFamily: 'LINUX' },
-      });
-      expect(task.ContainerDefinitions).toHaveLength(1);
-      const container = task.ContainerDefinitions[0];
-      expect(container.Name).toBe(name);
-      const imageParts = container.Image['Fn::Join'];
-      expect(imageParts[1].at(-1)).toBe(`/statuspage:${appVersion}`);
-      expect(container.Environment).toEqual([
-        { Name: 'APP_VERSION', Value: appVersion },
-        { Name: 'DB_HOST', Value: stacks.application.resolve(stacks.database.instance.dbInstanceEndpointAddress) },
-      ]);
-      for (const forbidden of ['DB_PASSWORD', 'DATABASE_URL']) {
-        expect(container.Environment.map((entry: { Name: string }) => entry.Name)).not.toContain(forbidden);
-      }
-      expect(container.Secrets).toEqual([{
-        Name: 'DB_PASSWORD', ValueFrom: { 'Fn::GetAtt': [expect.any(String), 'ARN'] },
-      }]);
-      const lookupId = container.Secrets[0].ValueFrom['Fn::GetAtt'][0];
-      const lookup = application.findResources('Custom::AWS')[lookupId];
-      expect(JSON.parse(lookup.Properties.Create)).toMatchObject({
-        service: 'SecretsManager', action: 'describeSecret', parameters: { SecretId: 'statuspage/db-app' },
-        outputPaths: ['ARN'],
-      });
-      expect(JSON.parse(lookup.Properties.Update)).toMatchObject({ action: 'describeSecret' });
-      expect(lookup.Properties.Delete).toBeUndefined();
-      expect(container.LogConfiguration).toMatchObject({ LogDriver: 'awslogs' });
-      const logId = container.LogConfiguration.Options['awslogs-group'].Ref;
-      expect(application.findResources('AWS::Logs::LogGroup')[logId]).toBeDefined();
-      if (name === 'api') {
-        expect(container.PortMappings).toEqual([{ ContainerPort: 8000, Protocol: 'tcp' }]);
-        expect(container.Command).toBeUndefined();
-      } else {
-        expect(container.Command).toEqual(['python', '-m', 'statuspage.worker']);
-        expect(container.PortMappings).toBeUndefined();
-      }
-    }
-  });
+  test('Lambda 2つは ARM64 コンテナイメージで、環境変数に DB パスワードを書かない', () => {
+    const fns = imageLambdas(application);
+    expect(fns).toHaveLength(2);
+    const lambdaSg = group(application, 'statuspage lambda');
+    const subnetIds = Object.keys(application.findResources('AWS::EC2::Subnet')).map(id => ({ Ref: id }));
 
-  test('api は2個を保って更新し、worker は古い1個を止めてから更新する', () => {
-    application.resourceCountIs('AWS::ECS::Service', 2);
-    const target = singleResource(application, 'AWS::ElasticLoadBalancingV2::TargetGroup', {});
-    for (const [name, desired, minimum, maximum, sg] of [
-      ['api', 2, 100, 200, 'web'], ['worker', 1, 0, 100, 'worker'],
+    const byCmd = Object.fromEntries(fns.map(([id, res]) => [
+      res.Properties.ImageConfig.Command[0],
+      { id, props: res.Properties },
+    ]));
+
+    for (const [cmd, timeout] of [
+      ['statuspage.lambda_handler.api_handler', 30],
+      ['statuspage.lambda_handler.worker_handler', 45],
     ] as const) {
-      const task = singleResource(application, 'AWS::ECS::TaskDefinition', {
-        ContainerDefinitions: Match.arrayWith([Match.objectLike({ Name: name })]),
-      });
-      const service = singleResource(application, 'AWS::ECS::Service', { TaskDefinition: { Ref: task.id } }).properties;
-      expect(service).toMatchObject({
-        LaunchType: 'FARGATE', DesiredCount: desired,
-        EnableExecuteCommand: false,
-        DeploymentConfiguration: {
-          MinimumHealthyPercent: minimum, MaximumPercent: maximum,
-          DeploymentCircuitBreaker: { Enable: true, Rollback: true },
+      const fn = byCmd[cmd];
+      expect(fn).toBeDefined();
+      expect(fn.props).toMatchObject({
+        PackageType: 'Image',
+        Architectures: ['arm64'],
+        MemorySize: 512,
+        Timeout: timeout,
+        ImageConfig: {
+          EntryPoint: ['/app/.venv/bin/python', '-m', 'awslambdaric'],
+          Command: [cmd],
         },
-        NetworkConfiguration: { AwsvpcConfiguration: {
-          AssignPublicIp: 'ENABLED',
-          Subnets: stacks.network.vpc.publicSubnets.map(subnet => stacks.application.resolve(subnet.subnetId)),
-          SecurityGroups: [groupId(group(application, `statuspage ${sg}`).id)],
-        } },
+        VpcConfig: {
+          SecurityGroupIds: [groupId(lambdaSg.id)],
+          SubnetIds: expect.arrayContaining(subnetIds),
+        },
       });
-      if (name === 'api') {
-        expect(service.HealthCheckGracePeriodSeconds).toBe(60);
-        expect(service.LoadBalancers).toEqual([{
-          ContainerName: 'api', ContainerPort: 8000, TargetGroupArn: { Ref: target.id },
-        }]);
+      const imageUriParts = fn.props.Code.ImageUri['Fn::Join'][1];
+      expect(imageUriParts.at(-1)).toBe(`/statuspage:${appVersion}`);
+
+      const envVars = fn.props.Environment.Variables;
+      expect(envVars.APP_VERSION).toBe(appVersion);
+      expect(envVars.DB_HOST).toEqual(
+        stacks.application.resolve(stacks.database.instance.dbInstanceEndpointAddress),
+      );
+      expect(envVars.DB_SECRET_ID).toBe('statuspage/db-app');
+      expect(envVars.DB_PASSWORD).toBeUndefined();
+      expect(envVars.DATABASE_URL).toBeUndefined();
+      if (cmd.endsWith('api_handler')) {
+        expect(envVars.ORIGIN_VERIFY_TOKEN).toEqual({ 'Fn::GetAtt': [expect.any(String), 'RandomPassword'] });
       } else {
-        expect(service.LoadBalancers ?? []).toEqual([]);
-        expect(service.HealthCheckGracePeriodSeconds).toBeUndefined();
+        expect(envVars.ORIGIN_VERIFY_TOKEN).toBeUndefined();
       }
     }
   });
 
-  test('秘密を読むのは実行ロールだけで、タスクロールは無権限に保つ', () => {
+  test('Secrets Manager の読み取り権限はアプリ Lambda 2つの実行ロールだけに限定する', () => {
     application.resourceCountIs('AWS::SecretsManager::Secret', 0);
-    const roles = application.findResources('AWS::IAM::Role');
-    const policies = Object.values(application.findResources('AWS::IAM::Policy'));
-    const policiesFor = (id: string) => policies.filter(policy =>
-      policy.Properties.Roles?.some((role: { Ref: string }) => role.Ref === id));
     const secretArn = stacks.application.resolve(stacks.application.formatArn({
       service: 'secretsmanager', resource: 'secret', resourceName: 'statuspage/db-app-??????',
       arnFormat: ArnFormat.COLON_RESOURCE_NAME,
     }));
-    const executionIds: string[] = [];
-    for (const task of Object.values(application.findResources('AWS::ECS::TaskDefinition'))) {
-      const taskRoleId = task.Properties.TaskRoleArn['Fn::GetAtt'][0];
-      expect(roles[taskRoleId].Properties.ManagedPolicyArns).toBeUndefined();
-      expect(roles[taskRoleId].Properties.Policies).toBeUndefined();
-      expect(policiesFor(taskRoleId)).toEqual([]);
-      const executionId = task.Properties.ExecutionRoleArn['Fn::GetAtt'][0];
-      executionIds.push(executionId);
-      const secretStatements = policiesFor(executionId).flatMap(policy => policy.Properties.PolicyDocument.Statement)
-        .filter(statement => [statement.Action].flat().some((action: string) => action.startsWith('secretsmanager:')));
-      expect(secretStatements).toEqual([{
-        Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: secretArn,
-      }]);
-    }
-    expect(new Set(executionIds).size).toBe(2);
+    const appRoleIds = imageLambdas(application).map(([, res]) => res.Properties.Role['Fn::GetAtt'][0]);
+    expect(new Set(appRoleIds).size).toBe(2);
+
+    const policies = Object.values(application.findResources('AWS::IAM::Policy'));
+    const secretReaders: string[] = [];
     for (const policy of policies) {
       for (const statement of policy.Properties.PolicyDocument.Statement) {
         if ([statement.Action].flat().includes('secretsmanager:GetSecretValue')) {
-          expect(policy.Properties.Roles.every((role: { Ref: string }) => executionIds.includes(role.Ref))).toBe(true);
-        }
-        if ([statement.Action].flat().includes('secretsmanager:DescribeSecret')) {
           expect(statement.Resource).toEqual(secretArn);
+          for (const role of policy.Properties.Roles) {
+            expect(appRoleIds).toContain(role.Ref);
+            secretReaders.push(role.Ref);
+          }
         }
       }
     }
+    expect(new Set(secretReaders)).toEqual(new Set(appRoleIds));
+  });
+
+  test('EventBridge は1分ごとに worker Lambda を呼び出す', () => {
+    const workerFn = imageLambdas(application).find(
+      ([, res]) => res.Properties.ImageConfig.Command[0] === 'statuspage.lambda_handler.worker_handler',
+    );
+    expect(workerFn).toBeDefined();
+    application.resourceCountIs('AWS::Events::Rule', 1);
+    application.hasResourceProperties('AWS::Events::Rule', {
+      ScheduleExpression: 'rate(1 minute)',
+      State: 'ENABLED',
+      Targets: Match.arrayWith([
+        Match.objectLike({ Arn: { 'Fn::GetAtt': [workerFn![0], 'Arn'] } }),
+      ]),
+    });
+  });
+
+  test('API Gateway (HTTP API) は api Lambda に統合される', () => {
+    const apiFn = imageLambdas(application).find(
+      ([, res]) => res.Properties.ImageConfig.Command[0] === 'statuspage.lambda_handler.api_handler',
+    );
+    expect(apiFn).toBeDefined();
+    application.resourceCountIs('AWS::ApiGatewayV2::Api', 1);
+    application.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'HTTP' });
+    application.hasResourceProperties('AWS::ApiGatewayV2::Integration', {
+      IntegrationType: 'AWS_PROXY',
+      IntegrationUri: { 'Fn::GetAtt': [apiFn![0], 'Arn'] },
+      PayloadFormatVersion: '2.0',
+    });
+  });
+
+  test('S3 は非公開・暗号化・自動削除で、CloudFront が OAC と IP 制限・オリジン検証ヘッダーで配信する', () => {
+    application.resourceCountIs('AWS::S3::Bucket', 1);
+    application.hasResource('AWS::S3::Bucket', {
+      DeletionPolicy: 'Delete',
+      UpdateReplacePolicy: 'Delete',
+      Properties: Match.objectLike({
+        PublicAccessBlockConfiguration: {
+          BlockPublicAcls: true,
+          BlockPublicPolicy: true,
+          IgnorePublicAcls: true,
+          RestrictPublicBuckets: true,
+        },
+        BucketEncryption: {
+          ServerSideEncryptionConfiguration: Match.arrayWith([
+            Match.objectLike({ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }),
+          ]),
+        },
+      }),
+    });
+
+    application.resourceCountIs('AWS::CloudFront::OriginAccessControl', 1);
+    const cfFn = singleResource(application, 'AWS::CloudFront::Function', {});
+    expect(cfFn.properties.FunctionConfig.Runtime).toBe('cloudfront-js-2.0');
+
+    const dist = singleResource(application, 'AWS::CloudFront::Distribution', {});
+    const distConfig = dist.properties.DistributionConfig;
+    expect(distConfig.DefaultRootObject).toBe('index.html');
+    expect(distConfig.DefaultCacheBehavior).toMatchObject({
+      ViewerProtocolPolicy: 'redirect-to-https',
+      FunctionAssociations: [{
+        EventType: 'viewer-request',
+        FunctionARN: { 'Fn::GetAtt': [cfFn.id, 'FunctionARN'] },
+      }],
+    });
+
+    const apiOrigin = distConfig.Origins.find(
+      (origin: { OriginCustomHeaders?: unknown[] }) => origin.OriginCustomHeaders,
+    );
+    expect(apiOrigin).toBeDefined();
+    expect(apiOrigin.OriginCustomHeaders).toEqual([{
+      HeaderName: 'X-Origin-Verify',
+      HeaderValue: { 'Fn::GetAtt': [expect.any(String), 'RandomPassword'] },
+    }]);
+
+    const paths = distConfig.CacheBehaviors.map((b: { PathPattern: string }) => b.PathPattern);
+    expect(paths).toEqual(['/api/*', '/healthz', '/docs', '/openapi.json']);
+    for (const behavior of distConfig.CacheBehaviors) {
+      expect(behavior).toMatchObject({
+        ViewerProtocolPolicy: 'redirect-to-https',
+        TargetOriginId: apiOrigin.Id,
+        FunctionAssociations: [{
+          EventType: 'viewer-request',
+          FunctionARN: { 'Fn::GetAtt': [cfFn.id, 'FunctionARN'] },
+        }],
+      });
+    }
+
+    application.hasOutput('CloudFrontUrl', {});
+    application.hasOutput('ApiUrl', {});
+  });
+
+  test('CIDR を渡さない App の CloudFront Function は空リストで全アクセスを拒否する', () => {
+    const closedStacks = createStacks([]);
+    const closed = Template.fromStack(closedStacks.application);
+    const cfFn = singleResource(closed, 'AWS::CloudFront::Function', {});
+    expect(cfFn.properties.FunctionCode).toContain('var RANGES = [];');
   });
 
   test('ロググループ2つは1週間保存し、App と一緒に消す', () => {
     application.resourceCountIs('AWS::Logs::LogGroup', 2);
     for (const log of Object.values(application.findResources('AWS::Logs::LogGroup'))) {
       expect(log).toMatchObject({
-        Properties: { RetentionInDays: 7 }, DeletionPolicy: 'Delete', UpdateReplacePolicy: 'Delete',
+        Properties: { RetentionInDays: 7 },
+        DeletionPolicy: 'Delete',
+        UpdateReplacePolicy: 'Delete',
       });
     }
   });

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>StatusPage</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 960px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+        color: #222;
+      }
+      h1 {
+        font-size: 1.5rem;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 0.5rem;
+        border-bottom: 1px solid #ddd;
+      }
+      .badge {
+        display: inline-block;
+        padding: 0.1rem 0.5rem;
+        border-radius: 4px;
+        font-weight: bold;
+        color: #fff;
+      }
+      .up {
+        background: #1a7f37;
+      }
+      .down {
+        background: #cf222e;
+      }
+      .unknown {
+        background: #888;
+      }
+      .muted {
+        color: #777;
+        font-size: 0.9rem;
+      }
+      .error {
+        color: #cf222e;
+        font-size: 0.85rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Status</h1>
+    <p class="muted">
+      30秒ごとに自動更新。監視対象の追加・削除は
+      <a href="/docs">/docs</a> から。
+    </p>
+    <div id="content"><p class="muted">読み込み中...</p></div>
+
+    <script>
+      const content = document.getElementById("content");
+
+      function formatUtc(isoString) {
+        const d = new Date(isoString);
+        if (Number.isNaN(d.getTime())) return isoString;
+        return d.toISOString().replace("T", " ").slice(0, 19);
+      }
+
+      function safeHttpUrl(raw) {
+        try {
+          const parsed = new URL(raw);
+          return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function renderTargets(targets) {
+        content.textContent = "";
+        if (!targets.length) {
+          const p = document.createElement("p");
+          p.append("監視対象がまだありません。");
+          const a = document.createElement("a");
+          a.href = "/docs";
+          a.textContent = "/docs";
+          p.append(a, " の ");
+          const code = document.createElement("code");
+          code.textContent = "POST /api/targets";
+          p.append(code, " から追加してください。");
+          content.append(p);
+          return;
+        }
+
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headerRow = document.createElement("tr");
+        for (const label of ["状態", "名前", "URL", "応答", "最終チェック (UTC)"]) {
+          const th = document.createElement("th");
+          th.textContent = label;
+          headerRow.append(th);
+        }
+        thead.append(headerRow);
+        table.append(thead);
+
+        const tbody = document.createElement("tbody");
+        for (const t of targets) {
+          const tr = document.createElement("tr");
+
+          const statusTd = document.createElement("td");
+          const badge = document.createElement("span");
+          if (!t.latest) {
+            badge.className = "badge unknown";
+            badge.textContent = "未チェック";
+          } else if (t.latest.ok) {
+            badge.className = "badge up";
+            badge.textContent = "UP";
+          } else {
+            badge.className = "badge down";
+            badge.textContent = "DOWN";
+          }
+          statusTd.append(badge);
+          tr.append(statusTd);
+
+          const nameTd = document.createElement("td");
+          nameTd.textContent = t.name;
+          tr.append(nameTd);
+
+          const urlTd = document.createElement("td");
+          const safeHref = safeHttpUrl(t.url);
+          if (safeHref) {
+            const link = document.createElement("a");
+            link.href = safeHref;
+            link.textContent = t.url;
+            urlTd.append(link);
+          } else {
+            urlTd.textContent = t.url;
+          }
+          tr.append(urlTd);
+
+          const responseTd = document.createElement("td");
+          if (t.latest) {
+            const parts = [String(t.latest.status_code ?? "-")];
+            if (t.latest.response_ms !== null && t.latest.response_ms !== undefined) {
+              parts.push(`${t.latest.response_ms}ms`);
+            }
+            responseTd.append(parts.join(" / "));
+            if (t.latest.error) {
+              const err = document.createElement("div");
+              err.className = "error";
+              err.textContent = t.latest.error;
+              responseTd.append(err);
+            }
+          } else {
+            responseTd.textContent = "-";
+          }
+          tr.append(responseTd);
+
+          const checkedTd = document.createElement("td");
+          checkedTd.className = "muted";
+          checkedTd.textContent = t.latest ? formatUtc(t.latest.checked_at) : "-";
+          tr.append(checkedTd);
+
+          tbody.append(tr);
+        }
+        table.append(tbody);
+        content.append(table);
+      }
+
+      async function load() {
+        try {
+          const res = await fetch("/api/targets", { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          renderTargets(await res.json());
+        } catch (err) {
+          content.textContent = "";
+          const p = document.createElement("p");
+          p.className = "error";
+          p.textContent = `監視対象を読み込めませんでした (${err.message})`;
+          content.append(p);
+        }
+      }
+
+      load();
+      setInterval(load, 30_000);
+    </script>
+  </body>
+</html>

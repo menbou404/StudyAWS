@@ -3,6 +3,7 @@
 起動方法: uvicorn statuspage.api:app
 """
 
+import hmac
 import socket
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 from sqlalchemy import select
@@ -31,6 +32,19 @@ app = FastAPI(title="StatusPage", lifespan=lifespan)
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 # Phase 7：nginx のない ECS でも応答元を確認する。ホスト名はタスク内で変わらない。
 HOSTNAME = socket.gethostname()
+
+
+@app.middleware("http")
+async def verify_origin(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Phase 8：CloudFront 経由の合言葉ヘッダーを検証し、API Gateway 直叩きを拒否する。"""
+    expected = config.ORIGIN_VERIFY_TOKEN
+    if expected:
+        actual = request.headers.get("x-origin-verify", "")
+        if not hmac.compare_digest(actual, expected):
+            return JSONResponse(status_code=403, content={"detail": "forbidden"})
+    return await call_next(request)
 
 
 @app.middleware("http")

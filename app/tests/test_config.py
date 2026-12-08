@@ -1,7 +1,9 @@
 import pytest
 from sqlalchemy.engine import make_url
+from sqlalchemy.pool import NullPool
 
 from statuspage.config import build_database_url
+from statuspage.db import create_db_engine
 
 
 def test_database_url_takes_precedence() -> None:
@@ -48,3 +50,53 @@ def test_database_host_requires_password(env: dict[str, str]) -> None:
 
 def test_database_url_defaults_to_sqlite() -> None:
     assert build_database_url({}) == "sqlite:///./dev.db"
+
+
+def test_database_url_reads_password_from_secret_id() -> None:
+    seen: list[str] = []
+
+    def fake_reader(secret_id: str) -> str:
+        seen.append(secret_id)
+        return "s3cr@t/value"
+
+    url = make_url(
+        build_database_url(
+            {"DB_HOST": "db.example", "DB_SECRET_ID": "statuspage/db-app"},
+            secret_reader=fake_reader,
+        )
+    )
+    assert seen == ["statuspage/db-app"]
+    assert url.password == "s3cr@t/value"
+    assert url.host == "db.example"
+
+
+def test_database_password_takes_precedence_over_secret_id() -> None:
+    def unexpected_reader(_secret_id: str) -> str:
+        raise AssertionError("DB_PASSWORD があるときは Secrets Manager を呼ばない")
+
+    url = make_url(
+        build_database_url(
+            {
+                "DB_HOST": "db.example",
+                "DB_PASSWORD": "direct-password",
+                "DB_SECRET_ID": "statuspage/db-app",
+            },
+            secret_reader=unexpected_reader,
+        )
+    )
+    assert url.password == "direct-password"
+
+
+def test_create_db_engine_uses_null_pool_on_lambda() -> None:
+    pg_url = "postgresql+psycopg://statuspage:pw@db.example:5432/statuspage"
+    lambda_engine = create_db_engine(pg_url, is_lambda=True)
+    try:
+        assert isinstance(lambda_engine.pool, NullPool)
+    finally:
+        lambda_engine.dispose()
+
+    normal_engine = create_db_engine(pg_url, is_lambda=False)
+    try:
+        assert not isinstance(normal_engine.pool, NullPool)
+    finally:
+        normal_engine.dispose()

@@ -63,3 +63,19 @@ def test_status_page_renders(client):
     assert response.status_code == 200
     assert "Example" in response.text
     assert "未チェック" in response.text
+
+
+def test_origin_verify_token_blocks_direct_access(
+    client: TestClient, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(config, "ORIGIN_VERIFY_TOKEN", "expected-secret-token")
+
+    # ヘッダーなし・不一致は 403 で拒否される
+    assert client.get("/healthz").status_code == 403
+    assert client.get("/healthz", headers={"X-Origin-Verify": "wrong"}).status_code == 403
+    assert client.get("/api/targets").status_code == 403
+
+    # CloudFront が付けるヘッダーと一致すれば通る
+    ok = client.get("/healthz", headers={"X-Origin-Verify": "expected-secret-token"})
+    assert ok.status_code == 200
+    assert ok.json()["status"] == "ok"

@@ -2,15 +2,27 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, create_engine
+from sqlalchemy import DateTime, Engine, ForeignKey, String, Text, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+from sqlalchemy.pool import NullPool
 
-from statuspage.config import DATABASE_URL
+from statuspage.config import DATABASE_URL, IS_LAMBDA
 
-# プールは接続を再利用するため、待機中に DB が再起動すると次の使用時まで気づかず、最初のリクエストが失敗する。
-# Phase 3 の RDS 再起動・フェイルオーバーに備え、pool_pre_ping で貸し出し前に軽量な確認を送り、切断済みなら再接続する。
-# 確認のために小さな追加の往復通信が発生する。
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+
+def create_db_engine(database_url: str, *, is_lambda: bool) -> Engine:
+    """実行環境に合わせた SQLAlchemy エンジンを作る。
+
+    Phase 8 の Lambda は並行起動時に RDS の接続上限を圧迫しやすいため、
+    接続を保持し続けない NullPool を使う（常駐の EC2・ECS では従来どおり pool_pre_ping）。
+    """
+    if is_lambda and not database_url.startswith("sqlite"):
+        return create_engine(database_url, poolclass=NullPool)
+    # プールは接続を再利用するため、待機中に DB が再起動すると次の使用時まで気づかず、最初のリクエストが失敗する。
+    # Phase 3 の RDS 再起動・フェイルオーバーに備え、pool_pre_ping で貸し出し前に軽量な確認を送り、切断済みなら再接続する。
+    return create_engine(database_url, pool_pre_ping=True)
+
+
+engine = create_db_engine(DATABASE_URL, is_lambda=IS_LAMBDA)
 SessionLocal = sessionmaker(engine)
 
 
