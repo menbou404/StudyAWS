@@ -14,7 +14,8 @@
 
 | 場所 | 中身 |
 |---|---|
-| `app/statuspage/` | FastAPI の API（`api.py`）、監視ジョブ（`worker.py`）、URL チェック（`checker.py`）、DB（`db.py`）、設定（`config.py`） |
+| `app/statuspage/` | FastAPI の API（`api.py`）、監視ジョブ（`worker.py`）、URL チェック（`checker.py`）、DB（`db.py`）、設定（`config.py`）、Lambda ハンドラー（`lambda_handler.py`、Phase 8 以降） |
+| `app/frontend/` | S3 + CloudFront で配信する静的なステータスページ（`index.html`、Phase 8 以降） |
 | `app/tests/` | pytest のテスト。`conftest.py` がテストごとに SQLite を作り直す |
 | `app/Dockerfile` | api と worker が共有するイメージ |
 | `compose.yaml` | db（PostgreSQL）/ api / worker |
@@ -57,7 +58,7 @@ docker compose up --build   # リポジトリ直下で、3つのコンテナを�
 
 - AWS CDK（TypeScript）で書く。場所は `infra/`（`bin/`、`lib/`、`test/`）。`aws-cdk-lib` と CDK CLI（`aws-cdk`）は `infra/package.json` で固定し、`package-lock.json` もコミットする
 - リージョンは `ap-southeast-2`。アカウントID はコードに書かず、`CDK_DEFAULT_ACCOUNT` から取る
-- スタックはライフサイクルで分ける：`StatuspageNetwork`（VPC・DB 用 SG）/ `StatuspageDatabase`（RDS）/ `StatuspageRegistry`（ECR、Phase 7 以降）/ `StatuspageApp`（alb・web・worker の SG と DB への受信ルール、ALB。Phase 6 までは IAM・起動テンプレート・ASG、Phase 7 以降は ECS のクラスター・タスク定義・サービス・ロググループ）/ `StatuspagePipeline`。App は毎日 `cdk destroy` されても、DB のデータが残るようにする。参照は App → Network・Database の一方向にする（循環させない）
+- スタックはライフサイクルで分ける：`StatuspageNetwork`（VPC・DB 用 SG）/ `StatuspageDatabase`（RDS）/ `StatuspageRegistry`（ECR、Phase 7 以降）/ `StatuspageApp`（DB への受信ルールとアプリ本体。Phase 6 までは ALB・IAM・起動テンプレート・ASG、Phase 7 は ALB・ECS のクラスター・タスク定義・サービス・ロググループ、Phase 8 以降は Lambda 用プライベートサブネットと NAT ゲートウェイ・Lambda・EventBridge・API Gateway・S3・CloudFront・ロググループ）/ `StatuspagePipeline`。App は毎日 `cdk destroy` されても、DB のデータが残るようにする。参照は App → Network・Database の一方向にする（循環させない）
 - 物理名は、ほかの仕組みが名前で探すものにだけ付ける（RDS の識別子 `statuspage-db`、シークレット `statuspage/db-app`）。それ以外は CDK に任せる
 - 秘密や環境ごとの値をコードに書かない。自分の IP アドレスは `-c allowedCidrs=a/32,b/32` で受け取り、未指定なら ALB に受信ルールを作らない。`cdk.context.json` は `.gitignore` 済み（アカウントID が入るため）
 - （Phase 6 まで）ユーザーデータは `deploy/ec2/user-data.sh` を読み込んで使う（worker 用は `ROLE="api"` を置き換える）。スクリプトをコードの中に複製しない
@@ -94,6 +95,20 @@ docker compose up --build   # リポジトリ直下で、3つのコンテナを�
 - api：希望数 2、minimumHealthyPercent 100・maximumPercent 200。worker：希望数 1、0・100（二重実行を避ける）。どちらもデプロイのサーキットブレーカー（rollback あり）。api のヘルスチェックの猶予は60秒、登録解除の遅延は30秒
 - パスワードはタスク定義の `secrets`（シークレット `statuspage/db-app` を参照）で渡し、`environment` に値を書かない。読むのはタスク実行ロールだけ。タスクロールには許可を付けない（アプリは AWS の API を呼ばない）
 - ログは `awslogs` で CloudWatch Logs へ。ロググループは App が持ち、保存1週間、スタックを消したら消す。Container Insights と ECS Exec は使わない（費用・権限を増やさない）
+
+## サーバーレス（Phase 8 以降）
+
+- コンテナイメージは Phase 7 の `app/Dockerfile`（ECR `statuspage:<appVersion>`、ARM64）をそのまま使う。`CMD` の `uvicorn` は残し（ローカルの `docker compose` と互換を保つ）、Python の依存に `awslambdaric`・`mangum`・`boto3` を追加する
+- Lambda 関数（api・worker の2つ）は ECR イメージから作成し、アーキテクチャ `ARM_64`、メモリ 512 MiB、タイムアウトは api 30秒・worker 45秒とする。エントリーポイントを `["/app/.venv/bin/python", "-m", "awslambdaric"]`、コマンドをそれぞれ `["statuspage.lambda_handler.api_handler"]`・`["statuspage.lambda_handler.worker_handler"]` に上書きする
+- `app/statuspage/lambda_handler.py`：`api_handler` は `Mangum(app)` で FastAPI を動かし（コールドスタート時に `init_db()`）、`worker_handler` は `init_db()` のあと `worker.run_once()` を 1回だけ呼んで `{"checked": count}` を返す
+- DB 接続の優先順は `DATABASE_URL` → `DB_HOST` + `DB_PASSWORD` → `DB_HOST` + `DB_SECRET_ID`（起動時に `boto3` で Secrets Manager から `statuspage/db-app` を読んでプロセス内にキャッシュ）→ SQLite。Lambda の環境変数にパスワードの値を書かない。Lambda 環境（`AWS_LAMBDA_FUNCTION_NAME` があるとき）は接続数の圧迫を避けるため SQLAlchemy の接続プールを最小限（`NullPool` または `pool_size=1, max_overflow=0`）にする
+- ネットワーク：`StatuspageNetwork` は変更せず、`StatuspageApp` の中に Lambda 用プライベートサブネット（2 AZ、`10.1.10.0/24`・`10.1.11.0/24`）と NAT ゲートウェイ 1個（Elastic IP 1個、public サブネットに配置）＋ルートテーブルを作る。これにより毎日の `statuspage-destroy` で NAT ゲートウェイも消えて待機費が 0 になる。Lambda 用 SG は `allowAllOutbound: true`（インバウンドなし）とし、DB の SG への 5432 番受信ルール（`CfnSecurityGroupIngress`）を `StatuspageApp` が所有する
+- EventBridge：`events.Rule`（`rate(1 minute)`）で worker Lambda を定期実行する
+- 入口と静的配信：
+  - 静的画面は `app/frontend/index.html` に置き（既存パイプラインのトリガー `app/**` で自動デプロイされる）、S3 バケット（パブリックアクセス全ブロック、`RemovalPolicy.DESTROY`・`autoDeleteObjects: true`）へ `BucketDeployment` で配置し CloudFront のキャッシュ無効化（`/*`）を行う
+  - API は API Gateway（HTTP API）→ api Lambda。CloudFront（既定ドメイン・HTTPS）は S3（OAC 経由、`defaultRootObject: 'index.html'`）を既定オリジン、API Gateway（`CACHING_DISABLED`・`ALL_VIEWER_EXCEPT_HOST_HEADER`）を `/api/*`・`/healthz`・`/docs`・`/openapi.json` のオリジンにする
+  - IP 制限は CloudFront Functions（`VIEWER_REQUEST`）で `allowedCidrs`（未指定なら全拒否、`0.0.0.0/0` は拒否）を確認し、一致しないアクセスは `403` を返す。CloudFront から API Gateway への転送時にカスタムヘッダー `X-Origin-Verify` を付け、api Lambda 側（`ORIGIN_VERIFY_TOKEN` 環境変数が設定されているときだけ検証）で一致しない直接アクセスを `403` で拒否する
+- ロググループは api・worker ともに `StatuspageApp` が持ち、保存 1週間、`RemovalPolicy.DESTROY` にする。`StatuspageApp` の出力は `CloudFrontUrl` と `ApiUrl`
 
 ## 禁止事項
 
