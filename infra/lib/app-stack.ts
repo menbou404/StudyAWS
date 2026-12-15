@@ -11,6 +11,8 @@ import {
   aws_apigatewayv2_integrations as integrations,
   aws_cloudfront as cloudfront,
   aws_cloudfront_origins as origins,
+  aws_cloudwatch as cloudwatch,
+  aws_cloudwatch_actions as cwActions,
   aws_ec2 as ec2,
   aws_ecr as ecr,
   aws_events as events,
@@ -21,6 +23,8 @@ import {
   aws_rds as rds,
   aws_s3 as s3,
   aws_s3_deployment as s3deploy,
+  aws_sns as sns,
+  aws_ssm as ssm,
   custom_resources as cr,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
@@ -258,6 +262,151 @@ export class AppStack extends Stack {
       distributionPaths: ['/*'],
       logGroup: apiLogs,
     });
+
+    // Phase 9 手順2・5：通知用 SNS トピックは手作業で作成して購読確認を維持し、ARN だけ SSM から参照する。
+    // lookup を使わないため、認証情報なしでも cdk synth が通る。
+    const alertTopicArn = ssm.StringParameter.valueForStringParameter(this, '/statuspage/alert-topic-arn');
+    const alertTopic = sns.Topic.fromTopicArn(this, 'AlertTopic', alertTopicArn);
+    const snsAction = new cwActions.SnsAction(alertTopic);
+
+    // Phase 9 手順5：JSON 構造化ログからアプリ固有の数値（DOWN 数・監視実行数）をカスタムメトリクス化する。
+    const targetDownFilter = new logs.MetricFilter(this, 'TargetDownMetricFilter', {
+      logGroup: workerLogs,
+      filterPattern: logs.FilterPattern.all(
+        logs.FilterPattern.stringValue('$.event', '=', 'check_result'),
+        logs.FilterPattern.booleanValue('$.ok', false),
+      ),
+      metricNamespace: 'StatusPage',
+      metricName: 'TargetDownCount',
+      metricValue: '1',
+      defaultValue: 0,
+    });
+    new logs.MetricFilter(this, 'WorkerCheckRunsMetricFilter', {
+      logGroup: workerLogs,
+      filterPattern: logs.FilterPattern.stringValue('$.event', '=', 'check_summary'),
+      metricNamespace: 'StatusPage',
+      metricName: 'WorkerCheckRuns',
+      metricValue: '1',
+    });
+
+    // Phase 9 手順3・5：標準解像度アラーム 4個（常時無料枠 10個以内）を App に置き、destroy で一緒に消す。
+    const alarmPeriod = Duration.minutes(5);
+    const createAlertAlarm = (
+      alarmId: string,
+      propsAlarm: Omit<cloudwatch.AlarmProps, 'evaluationPeriods'>,
+    ): cloudwatch.Alarm => {
+      const alarm = new cloudwatch.Alarm(this, alarmId, {
+        evaluationPeriods: 1,
+        ...propsAlarm,
+      });
+      alarm.addAlarmAction(snsAction);
+      alarm.addOkAction(snsAction);
+      return alarm;
+    };
+
+    createAlertAlarm('ApiErrorsAlarm', {
+      alarmDescription: 'api Lambda でエラーが発生した',
+      metric: apiFn.metricErrors({ period: alarmPeriod, statistic: 'Sum' }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    createAlertAlarm('WorkerErrorsAlarm', {
+      alarmDescription: 'worker Lambda でエラーが発生した',
+      metric: workerFn.metricErrors({ period: alarmPeriod, statistic: 'Sum' }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    // Phase 1・Phase 9 手順7：監視ジョブ自体が止まったことを、データ欠損を異常扱い（BREACHING）して検知する。
+    createAlertAlarm('WorkerSilentAlarm', {
+      alarmDescription: 'worker Lambda が 5分間 1回も実行されていない（ハートビート停止）',
+      metric: workerFn.metricInvocations({ period: alarmPeriod, statistic: 'Sum' }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    createAlertAlarm('Api5xxAlarm', {
+      alarmDescription: 'API Gateway が 5xx サーバーエラーを返した',
+      metric: httpApi.metricServerError({ period: alarmPeriod, statistic: 'Sum' }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    // Phase 9 手順3・5：障害時に1枚目で全体を見渡すダッシュボードをコード化する（無料枠 3個以内）。
+    const dashboard = new cloudwatch.Dashboard(this, 'Dashboard', {
+      dashboardName: 'StatusPage',
+    });
+    dashboard.addWidgets(
+      new cloudwatch.GraphWidget({
+        title: 'API Gateway リクエスト・エラー',
+        width: 12,
+        left: [
+          httpApi.metricCount({ period: alarmPeriod, statistic: 'Sum', label: 'Requests' }),
+          httpApi.metricClientError({ period: alarmPeriod, statistic: 'Sum', label: '4xx' }),
+          httpApi.metricServerError({ period: alarmPeriod, statistic: 'Sum', label: '5xx' }),
+        ],
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'API Gateway レイテンシ (ms)',
+        width: 12,
+        left: [
+          httpApi.metricLatency({ period: alarmPeriod, statistic: 'Average', label: 'Average' }),
+          httpApi.metricLatency({ period: alarmPeriod, statistic: 'p95', label: 'p95' }),
+        ],
+      }),
+    );
+    dashboard.addWidgets(
+      new cloudwatch.GraphWidget({
+        title: 'api Lambda 呼び出し・エラー',
+        width: 12,
+        left: [
+          apiFn.metricInvocations({ period: alarmPeriod, statistic: 'Sum', label: 'Invocations' }),
+          apiFn.metricErrors({ period: alarmPeriod, statistic: 'Sum', label: 'Errors' }),
+        ],
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'api Lambda 実行時間 (ms)',
+        width: 12,
+        left: [
+          apiFn.metricDuration({ period: alarmPeriod, statistic: 'Average', label: 'Average' }),
+          apiFn.metricDuration({ period: alarmPeriod, statistic: 'p95', label: 'p95' }),
+        ],
+      }),
+    );
+    dashboard.addWidgets(
+      new cloudwatch.GraphWidget({
+        title: 'worker Lambda 呼び出し・エラー・DOWN 数',
+        width: 12,
+        left: [
+          workerFn.metricInvocations({ period: alarmPeriod, statistic: 'Sum', label: 'Invocations' }),
+          workerFn.metricErrors({ period: alarmPeriod, statistic: 'Sum', label: 'Errors' }),
+          targetDownFilter.metric({ period: alarmPeriod, statistic: 'Sum', label: 'TargetDownCount' }),
+        ],
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'worker Lambda 実行時間 (ms)',
+        width: 12,
+        left: [
+          workerFn.metricDuration({ period: alarmPeriod, statistic: 'Average', label: 'Average' }),
+          workerFn.metricDuration({ period: alarmPeriod, statistic: 'p95', label: 'p95' }),
+        ],
+      }),
+    );
+    dashboard.addWidgets(
+      new cloudwatch.GraphWidget({
+        title: 'RDS CPU (%)・接続数',
+        width: 12,
+        left: [props.database.metricCPUUtilization({ period: alarmPeriod, statistic: 'Average', label: 'CPU %' })],
+        right: [props.database.metricDatabaseConnections({ period: alarmPeriod, statistic: 'Average', label: 'Connections' })],
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'RDS 空きストレージ (Bytes)',
+        width: 12,
+        left: [props.database.metricFreeStorageSpace({ period: alarmPeriod, statistic: 'Average', label: 'FreeStorage' })],
+      }),
+    );
 
     // Phase 8 手順5：利用する CloudFront の URL と、直叩き拒否を検証する API Gateway の URL を出力する。
     new CfnOutput(this, 'CloudFrontUrl', { value: `https://${distribution.distributionDomainName}` });

@@ -15,6 +15,7 @@ from sqlalchemy import delete, select
 from statuspage.checker import check_url
 from statuspage.config import CHECK_INTERVAL_SECONDS, CHECK_TIMEOUT_SECONDS, RETENTION_DAYS
 from statuspage.db import Check, SessionLocal, Target, init_db, utcnow
+from statuspage.logging_utils import configure_logging
 
 logger = logging.getLogger("statuspage.worker")
 stop_event = threading.Event()
@@ -46,6 +47,14 @@ def run_once() -> int:
                 result.status_code or "-",
                 f"{result.response_ms}ms" if result.response_ms is not None else "-",
                 result.error or "",
+                extra={
+                    "event": "check_result",
+                    "url": target.url,
+                    "ok": result.ok,
+                    "status_code": result.status_code,
+                    "response_ms": result.response_ms,
+                    "error": result.error,
+                },
             )
 
         # 古い記録を消す（放っておくと 1ターゲットあたり 1日 1440 行ずつ増え続ける）
@@ -64,18 +73,21 @@ def run_forever(stop: threading.Event) -> None:
         started = time.monotonic()
         try:
             count = run_once()
-            logger.info("checked %d target(s)", count)
+            logger.info(
+                "checked %d target(s)",
+                count,
+                extra={"event": "check_summary", "checked": count},
+            )
         except Exception:
             # DB が一時的に落ちていても、ジョブ自体は止めずに次の回でやり直す
-            logger.exception("check run failed")
+            logger.exception("check run failed", extra={"event": "check_error"})
         elapsed = time.monotonic() - started
         stop.wait(timeout=max(0.0, CHECK_INTERVAL_SECONDS - elapsed))
     logger.info("worker stopped")
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)  # 自前のログと重複するので抑える
+    configure_logging()
     # PID 1 はハンドラなしだと SIGTERM を無視する。ECS/systemd は SIGTERM の後に SIGKILL を送る。
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)

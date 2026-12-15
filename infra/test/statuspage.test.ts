@@ -66,7 +66,7 @@ function imageLambdas(template: Template) {
   }));
 }
 
-describe('Phase 5〜8 のスタック', () => {
+describe('Phase 5〜9 のスタック', () => {
   const stacks = createStacks(allowedCidrs);
   const assembly = stacks.app.synth();
   const network = Template.fromStack(stacks.network);
@@ -426,6 +426,81 @@ describe('Phase 5〜8 のスタック', () => {
         DeletionPolicy: 'Delete',
         UpdateReplacePolicy: 'Delete',
       });
+    }
+  });
+
+  test('WorkerLogs に JSON 構造化ログ用のメトリクスフィルター2個を作る', () => {
+    application.resourceCountIs('AWS::Logs::MetricFilter', 2);
+    application.hasResourceProperties('AWS::Logs::MetricFilter', {
+      FilterPattern: '{ ($.event = "check_result") && ($.ok IS FALSE) }',
+      MetricTransformations: [{
+        MetricNamespace: 'StatusPage',
+        MetricName: 'TargetDownCount',
+        MetricValue: '1',
+        DefaultValue: 0,
+      }],
+    });
+    application.hasResourceProperties('AWS::Logs::MetricFilter', {
+      FilterPattern: '{ $.event = "check_summary" }',
+      MetricTransformations: [{
+        MetricNamespace: 'StatusPage',
+        MetricName: 'WorkerCheckRuns',
+        MetricValue: '1',
+      }],
+    });
+  });
+
+  test('アラーム4個は SSM 参照の SNS トピックへ発報・復旧通知し、WorkerSilent だけ欠損を異常扱いする', () => {
+    // 通知先トピックは手作業で維持し、App スタック内では作成しない。
+    application.resourceCountIs('AWS::SNS::Topic', 0);
+    const params = application.toJSON().Parameters ?? {};
+    const topicParamEntry = Object.entries(params).find(
+      ([, def]) => (def as { Default?: string }).Default === '/statuspage/alert-topic-arn',
+    );
+    expect(topicParamEntry).toBeDefined();
+    expect((topicParamEntry![1] as { Type?: string }).Type).toBe('AWS::SSM::Parameter::Value<String>');
+    const topicRef = { Ref: topicParamEntry![0] };
+
+    const alarms = Object.values(application.findResources('AWS::CloudWatch::Alarm'));
+    expect(alarms).toHaveLength(4);
+    for (const alarm of alarms) {
+      expect(alarm.Properties).toMatchObject({
+        Period: 300,
+        Statistic: 'Sum',
+        EvaluationPeriods: 1,
+        Threshold: 1,
+        AlarmActions: [topicRef],
+        OKActions: [topicRef],
+      });
+    }
+
+    // エラー系3つは欠損を正常扱い（notBreaching）、ハートビート監視の WorkerSilent だけ breaching。
+    const byMetric = (metricName: string, missing: string, op: string) => alarms.filter(alarm =>
+      alarm.Properties.MetricName === metricName
+      && alarm.Properties.TreatMissingData === missing
+      && alarm.Properties.ComparisonOperator === op);
+    expect(byMetric('Errors', 'notBreaching', 'GreaterThanOrEqualToThreshold')).toHaveLength(2);
+    expect(byMetric('5xx', 'notBreaching', 'GreaterThanOrEqualToThreshold')).toHaveLength(1);
+    expect(byMetric('Invocations', 'breaching', 'LessThanThreshold')).toHaveLength(1);
+  });
+
+  test('ダッシュボード StatusPage に API・Lambda・Worker・RDS のメトリクスを載せる', () => {
+    application.resourceCountIs('AWS::CloudWatch::Dashboard', 1);
+    const dashboard = singleResource(application, 'AWS::CloudWatch::Dashboard', {
+      DashboardName: 'StatusPage',
+    });
+    const bodyText = JSON.stringify(dashboard.properties.DashboardBody);
+    for (const expected of [
+      'AWS/ApiGateway',
+      'AWS/Lambda',
+      'StatusPage',
+      'TargetDownCount',
+      'AWS/RDS',
+      'CPUUtilization',
+      'DatabaseConnections',
+      'FreeStorageSpace',
+    ]) {
+      expect(bodyText).toContain(expected);
     }
   });
 
