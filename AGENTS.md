@@ -14,7 +14,7 @@
 
 | 場所 | 中身 |
 |---|---|
-| `app/statuspage/` | FastAPI の API（`api.py`）、監視ジョブ（`worker.py`）、URL チェック（`checker.py`）、DB（`db.py`）、設定（`config.py`）、Lambda ハンドラー（`lambda_handler.py`、Phase 8 以降） |
+| `app/statuspage/` | FastAPI の API（`api.py`）、監視ジョブ（`worker.py`）、URL チェック（`checker.py`）、DB（`db.py`）、設定（`config.py`）、Lambda ハンドラー（`lambda_handler.py`、Phase 8 以降）、構造化ログ（`logging_utils.py`、Phase 9 以降） |
 | `app/frontend/` | S3 + CloudFront で配信する静的なステータスページ（`index.html`、Phase 8 以降） |
 | `app/tests/` | pytest のテスト。`conftest.py` がテストごとに SQLite を作り直す |
 | `app/Dockerfile` | api と worker が共有するイメージ |
@@ -109,6 +109,20 @@ docker compose up --build   # リポジトリ直下で、3つのコンテナを�
   - API は API Gateway（HTTP API）→ api Lambda。CloudFront（既定ドメイン・HTTPS）は S3（OAC 経由、`defaultRootObject: 'index.html'`）を既定オリジン、API Gateway（`CACHING_DISABLED`・`ALL_VIEWER_EXCEPT_HOST_HEADER`）を `/api/*`・`/healthz`・`/docs`・`/openapi.json` のオリジンにする
   - IP 制限は CloudFront Functions（`VIEWER_REQUEST`）で `allowedCidrs`（未指定なら全拒否、`0.0.0.0/0` は拒否）を確認し、一致しないアクセスは `403` を返す。CloudFront から API Gateway への転送時にカスタムヘッダー `X-Origin-Verify` を付け、api Lambda 側（`ORIGIN_VERIFY_TOKEN` 環境変数が設定されているときだけ検証）で一致しない直接アクセスを `403` で拒否する
 - ロググループは api・worker ともに `StatuspageApp` が持ち、保存 1週間、`RemovalPolicy.DESTROY` にする。`StatuspageApp` の出力は `CloudFrontUrl` と `ApiUrl`
+
+## 運用・監視（Phase 9 以降）
+
+- 構造化ログ：`app/statuspage/logging_utils.py` に 1行 1JSON を出力する `JsonFormatter` とロガー初期化関数を置き、`worker.py` と `lambda_handler.py` で使う。チェック結果は `event="check_result"`（`url`・`ok`・`status_code`・`response_ms`・`error`）、1回分のサマリーは `event="check_summary"`（`checked`）として JSON ログに出す
+- 通知先 SNS トピック（`statuspage-alerts`）は手作業で作成し（メール購読の確認を毎回やり直さないため、またメールアドレスをコードやパラメータストアに書かないため）、ARN を SSM パラメータ `/statuspage/alert-topic-arn` に保存する。`StatuspageApp` は `ssm.StringParameter.valueForStringParameter(this, '/statuspage/alert-topic-arn')` で参照する（コンテキスト lookup を使わず、認証情報なしで `cdk synth` が通るようにする）
+- メトリクスフィルター：`WorkerLogs` に名前空間 `StatusPage` のカスタムメトリクスを 2個作る（常時無料枠 10個以内）
+  - `TargetDownCount`：パターン `{ $.event = "check_result" && $.ok = false }`、値 `1`
+  - `WorkerCheckRuns`：パターン `{ $.event = "check_summary" }`、値 `1`
+- CloudWatch アラーム：`StatuspageApp` に 4個作り（標準解像度・無料枠 10個以内、毎日 `destroy` で消して停止中の誤報を防ぐ）、すべてに SNS への `ALARM` アクションと `OK`（復旧）アクションを付ける
+  - `ApiErrors`：api Lambda の `Errors`、5分間 `Sum >= 1`、`TreatMissingData.NOT_BREACHING`
+  - `WorkerErrors`：worker Lambda の `Errors`、5分間 `Sum >= 1`、`TreatMissingData.NOT_BREACHING`
+  - `WorkerSilent`：worker Lambda の `Invocations`、5分間 `Sum < 1`、`TreatMissingData.BREACHING`（監視ツール自体の停止を検知するハートビート監視）
+  - `Api5xx`：API Gateway の `5xx`、5分間 `Sum >= 1`、`TreatMissingData.NOT_BREACHING`
+- CloudWatch ダッシュボード：`StatuspageApp` に `StatusPage` ダッシュボードを 1個作成し（無料枠 3個以内）、API Gateway（リクエスト数・4xx/5xx・レイテンシ）、api Lambda（呼び出し数・エラー・Duration 平均/p95）、worker Lambda（呼び出し数・エラー・Duration・`TargetDownCount`）、RDS（CPU 使用率・接続数・空きストレージ）を並べる
 
 ## 禁止事項
 

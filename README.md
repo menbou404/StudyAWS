@@ -18,8 +18,8 @@
 | 5. コード化 | ここまでの構成を AWS CDK (TypeScript) で再現 | IaC, CloudFormation, CDK | ✅ |
 | 6. CI/CD | GitHub Actions でテスト、CodePipeline で自動デプロイ（ローリング更新・ロールバック） | GitHub Actions, CodePipeline, CodeBuild, CodeConnections, Parameter Store | ✅ |
 | 7. コンテナ化 | ECR + ECS Fargate（パイプラインでイメージを作ってデプロイ） | ECR, ECS, Fargate, CloudWatch Logs, コンテナオーケストレーション | ✅ |
-| 8. サーバーレス化 | Lambda + EventBridge, S3 + CloudFront | サーバーレス, コスト比較 | 🚧 |
-| 9. 運用・監視 | ログ・メトリクス・アラーム | CloudWatch | |
+| 8. サーバーレス化 | Lambda + EventBridge, S3 + CloudFront | サーバーレス, コスト比較 | ✅ |
+| 9. 運用・監視 | ログ・メトリクス・アラーム | CloudWatch | 🚧 |
 
 ## ドキュメント
 
@@ -42,6 +42,7 @@
 - Phase 6: [手順書](docs/phase6-setup.md) / [知識まとめ](docs/phase6-study.md) / [付録](docs/phase6-appendix.md)
 - Phase 7: [手順書](docs/phase7-setup.md) / [知識まとめ](docs/phase7-study.md) / [付録](docs/phase7-appendix.md)
 - Phase 8: [手順書](docs/phase8-setup.md) / [知識まとめ](docs/phase8-study.md) / [付録](docs/phase8-appendix.md)
+- Phase 9: [手順書](docs/phase9-setup.md) / [知識まとめ](docs/phase9-study.md) / [付録](docs/phase9-appendix.md)
 
 ## 環境
 
